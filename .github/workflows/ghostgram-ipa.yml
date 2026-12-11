@@ -1,0 +1,251 @@
+name: Build Ghostgram 13.5 IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      preflight_only:
+        description: 'Check dependencies and Bazel analysis without compiling IPA'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 360
+    steps:
+      - name: Validate API secrets
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re
+          for name, pattern in [('TG_API_ID', r'[0-9]+'), ('TG_API_HASH', r'[0-9a-fA-F]{32}')]:
+              if not re.fullmatch(pattern, os.environ[name].strip()):
+                  raise SystemExit(f'Missing or invalid {name}')
+          print('API credentials format OK')
+          PY
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare repository
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          assert json.load(open('versions.json'))['app'] == '13.5', 'Expected Ghostgram 13.5'
+          PY
+          git submodule sync --recursive
+          git submodule update --init --recursive --depth 1 || git submodule update --init --recursive
+          git submodule status --recursive | awk '/^[-+U]/{print; bad=1} END{exit bad}'
+          df -h
+
+      - name: Prepare Xcode and Metal
+        run: |
+          set -euo pipefail
+          desired=$(python3 -c 'import json; print(json.load(open("versions.json"))["xcode"])')
+          if [ -d "/Applications/Xcode_${desired}.app" ]; then
+            sudo xcode-select -s "/Applications/Xcode_${desired}.app/Contents/Developer"
+          else
+            selected=$(find /Applications -maxdepth 1 -name 'Xcode_27*.app' ! -iname '*beta*' | sort -V | tail -1)
+            if [ -n "$selected" ]; then sudo xcode-select -s "$selected/Contents/Developer"; fi
+          fi
+          xcodebuild -version
+          xcodebuild -version | grep -q '^Xcode 27\.'
+          active=$(cd "$(xcode-select -p)/../.." && pwd -P)
+          for app in /Applications/Xcode*.app; do
+            [ -d "$app" ] || continue
+            real=$(cd "$app" && pwd -P)
+            if [ "$real" != "$active" ]; then sudo rm -rf "$app"; fi
+          done
+          sudo rm -rf /Users/runner/Library/Android /usr/local/lib/android || true
+          sudo xcodebuild -runFirstLaunch || true
+          if ! xcrun -sdk iphoneos metal -v >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun -sdk iphoneos metal -v
+          xcrun --sdk iphoneos --show-sdk-path
+          df -h
+
+      - name: Setup Go for Xray
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: Ghostgram/Features/Vless/Core/go/go.mod
+          cache: false
+
+      - name: Configure app and apply upstream patches
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 - <<'PY'
+          import json, os, pathlib
+          p = pathlib.Path('build-system')
+          config = json.loads((p / 'ghostgram-configuration.example.json').read_text())
+          config.update(bundle_id='ph.telegra.Telegraph', team_id='C67CF9S4VU',
+                        api_id=os.environ['TG_API_ID'].strip(), api_hash=os.environ['TG_API_HASH'].strip())
+          (p / 'ghostgram-configuration.json').write_text(json.dumps(config, indent=2))
+          print('Configuration created')
+          PY
+          chmod +x build-system/GGBuild.sh build-system/GGXcodeConfig.sh
+          GG_PATCHES_ONLY=1 GG_CODESIGN=build-system/fake-codesigning bash build-system/GGBuild.sh
+          printf '\nstartup --host_jvm_args=-Xmx2048m\nbuild --worker_max_instances=2\n' >> build-system/GGXcode.bazelrc
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('build-system/Make/Make.py')
+          s = p.read_text()
+          for old, new in [('--apple_generate_dsym','--noapple_generate_dsym'), ('--output_groups=+dsyms','--output_groups=-dsyms')]:
+              assert old in s, f'Make.py changed: {old}'
+              s = s.replace(old, new)
+          p.write_text(s)
+          PY
+
+      - name: Prepare and verify fake signing profiles
+        run: |
+          set -euo pipefail
+          python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs
+          python3 - <<'PY'
+          import datetime, pathlib, plistlib, subprocess, tempfile
+          base = pathlib.Path('build-system/fake-codesigning')
+          cert = (base / 'certs/Public.cer').read_bytes()
+          identity = 'Apple Distribution: Telegram FZ-LLC (C67CF9S4VU)'
+          prefix = 'C67CF9S4VU.ph.telegra.Telegraph'
+          required = {prefix+s for s in ('', '.Share', '.NotificationContent', '.NotificationService', '.Widget', '.SiriIntents', '.BroadcastUpload')}
+          seen = set()
+          for p in sorted((base / 'profiles').glob('*.mobileprovision')):
+              data = plistlib.loads(subprocess.check_output(['security','cms','-D','-i',str(p)]))
+              ent = data['Entitlements']
+              appid = ent['application-identifier']
+              if appid == prefix:
+                  assert ent.get('aps-environment') in ('production', 'development'), 'Main fake profile lacks APNs entitlement'
+              data['ExpirationDate'] = datetime.datetime(2030,10,1)
+              data['DeveloperCertificates'] = [cert]
+              data.pop('DER-Encoded-Profile', None)
+              with tempfile.TemporaryDirectory() as td:
+                  src = pathlib.Path(td)/'profile.plist'
+                  src.write_bytes(plistlib.dumps(data))
+                  subprocess.check_call(['security','cms','-S','-k','temp.keychain','-N',identity,'-i',str(src),'-o',str(p)])
+              decoded = plistlib.loads(subprocess.check_output(['/usr/bin/openssl','smime','-inform','der','-verify','-noverify','-in',str(p)], stderr=subprocess.DEVNULL))
+              assert decoded['Entitlements']['application-identifier'] == appid
+              seen.add(appid)
+              print(f'Profile OK: {p.name}')
+          assert required <= seen, f'Missing profile IDs: {sorted(required-seen)}'
+          if prefix + '.WidgetRuntime' not in seen:
+              print('No optional WidgetRuntime profile; upstream excludes that extension')
+          PY
+
+      - name: Build and check Xray framework
+        run: |
+          set -euo pipefail
+          go version
+          bash Ghostgram/Features/Vless/Core/build-core.sh
+          core=Ghostgram/Features/Vless/Core/build/ios_arm64/GGXrayCore.framework.zip
+          test -s "$core"
+          unzip -tq "$core"
+          unzip -Z1 "$core" | grep -Fx 'GGXrayCore.framework/GGXrayCore'
+
+      - name: Restore Bazel disk cache (private repositories only)
+        if: ${{ github.event.repository.private }}
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/gg-bazel-disk-cache
+          key: gg-135-${{ runner.arch }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            gg-135-${{ runner.arch }}-${{ github.sha }}-
+
+      - name: Configure build command
+        run: |
+          set -euo pipefail
+          number=$(( $(git rev-list --count HEAD) + $(cat build_number_offset) ))
+          echo "BUILD_NUMBER=$number" >> "$GITHUB_ENV"
+          cat > "$RUNNER_TEMP/gg-build.sh" <<'SH'
+          #!/bin/bash
+          set -euo pipefail
+          args=(--overrideXcodeVersion --bazelUserRoot=/private/var/tmp/_bazel_gg)
+          if [ "$USE_PRIVATE_CACHE" = true ]; then
+            args+=(--cacheDir "$HOME/gg-bazel-disk-cache")
+          fi
+          python3 -u build-system/Make/Make.py "${args[@]}" build \
+            --configurationPath=build-system/ghostgram-configuration.json \
+            --codesigningInformationPath=build-system/fake-codesigning \
+            --configuration=release_arm64 --buildNumber="$BUILD_NUMBER"
+          SH
+          chmod +x "$RUNNER_TEMP/gg-build.sh"
+
+      - name: Bazel preflight - analysis without compiling
+        env:
+          USE_PRIVATE_CACHE: ${{ github.event.repository.private }}
+        run: |
+          set -euo pipefail
+          rc=build-system/GGXcode.bazelrc
+          cp "$rc" "$RUNNER_TEMP/gg-original.bazelrc"
+          trap 'cp "$RUNNER_TEMP/gg-original.bazelrc" "$rc"' EXIT
+          printf '\nbuild --nobuild\n' >> "$rc"
+          bash "$RUNNER_TEMP/gg-build.sh"
+          echo 'BAZEL PREFLIGHT OK'
+
+      - name: Compile Ghostgram 13.5
+        if: ${{ !inputs.preflight_only }}
+        env:
+          USE_PRIVATE_CACHE: ${{ github.event.repository.private }}
+        run: |
+          set -euo pipefail
+          df -h
+          bash "$RUNNER_TEMP/gg-build.sh"
+          test -s bazel-bin/Telegram/Telegram.ipa
+          mkdir -p build-output/ipa
+          cp bazel-bin/Telegram/Telegram.ipa build-output/ipa/Ghostgram.ipa
+
+      - name: Verify IPA contents
+        if: ${{ !inputs.preflight_only }}
+        run: |
+          set -euo pipefail
+          unzip -tq build-output/ipa/Ghostgram.ipa
+          python3 - <<'PY'
+          import plistlib, zipfile
+          with zipfile.ZipFile('build-output/ipa/Ghostgram.ipa') as z:
+              names = set(z.namelist())
+              apps = [n for n in names if n.startswith('Payload/') and n.count('/') == 2 and n.endswith('.app/Info.plist')]
+              assert len(apps) == 1, f'Expected one main application: {apps}'
+              app = apps[0].rsplit('/',1)[0]
+              info = plistlib.loads(z.read(apps[0]))
+              assert str(info['CFBundleShortVersionString']) == '13.5', 'Unexpected IPA version'
+              assert info['CFBundleIdentifier'] == 'ph.telegra.Telegraph'
+              assert app+'/Frameworks/GGXrayCore.framework/GGXrayCore' in names, 'Xray missing'
+              ext = set()
+              for n in names:
+                  if n.startswith(app+'/PlugIns/') and n.endswith('.appex/Info.plist'):
+                      ext.add(plistlib.loads(z.read(n))['CFBundleIdentifier'])
+              required = {info['CFBundleIdentifier']+s for s in ('.Share','.NotificationContent','.NotificationService','.Widget','.SiriIntents','.BroadcastUpload')}
+              assert required <= ext, f'Missing extensions: {sorted(required-ext)}'
+              print('IPA integrity, version, Xray and extensions OK')
+          PY
+          ls -lh build-output/ipa/Ghostgram.ipa
+
+      - name: Upload IPA for re-signing
+        if: ${{ !inputs.preflight_only }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ghostgram-13.5-${{ env.BUILD_NUMBER }}-for-resign
+          path: build-output/ipa/Ghostgram.ipa
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Save Bazel cache even if compilation fails (private only)
+        if: ${{ !cancelled() && github.event.repository.private && !inputs.preflight_only }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ~/gg-bazel-disk-cache
+          key: gg-135-${{ runner.arch }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
