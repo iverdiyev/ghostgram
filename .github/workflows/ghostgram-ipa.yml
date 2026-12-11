@@ -58,8 +58,12 @@ jobs:
             selected=$(find /Applications -maxdepth 1 -name 'Xcode_27*.app' ! -iname '*beta*' | sort -V | tail -1)
             if [ -n "$selected" ]; then sudo xcode-select -s "$selected/Contents/Developer"; fi
           fi
-          xcodebuild -version
-          xcodebuild -version | grep -q '^Xcode 27\.'
+          xcode_version=$(xcodebuild -version)
+          printf '%s\n' "$xcode_version"
+          case "$xcode_version" in
+            'Xcode 27.'*) ;;
+            *) echo 'ERROR: Xcode 27.x is required' >&2; exit 1 ;;
+          esac
           active=$(cd "$(xcode-select -p)/../.." && pwd -P)
           for app in /Applications/Xcode*.app; do
             [ -d "$app" ] || continue
